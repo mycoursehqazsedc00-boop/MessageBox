@@ -16,7 +16,7 @@
 
 MessageBox.compat = MessageBox.compat or {}
 local C = MessageBox.compat
-C.VERSION = "1.1.0"
+C.VERSION = "1.2.0"
 
 ------------------------------------------------------------------------
 -- 0. Settings, trace, small helpers
@@ -31,13 +31,15 @@ C.defaults = {
 	whoTimeoutMax    = 45,
 	whoSkipIfClassKnown = false,
 	classicSilentWho = true,   -- ClassicAPI: route /who silently, suppress friends popup
-	xpFlash          = true,   -- UnitXP: flash taskbar on whisper (background only)
+	autoCopyUrl      = true,   -- ClassicAPI: copy clicked URLs directly to clipboard when CopyToClipboard exists
+	xpFlash          = true,   -- UnitXP / ClassicAPI FlashClientIcon: flash taskbar on whisper (background only)
 	xpSystemSound    = false,  -- UnitXP: OS sound on whisper (off: addon already has a sound)
 	xpSoundCooldown  = 2,      -- UnitXP: minimum seconds between OS sound alerts
 	npWhisperBubbles = false,  -- Nampower: chat bubbles for whispers (opt-in)
 }
 
 C.lastSoundAt = 0
+C.pendingGuidNames = {}
 
 function C:Get(key)
 	local s = MessageBox.settings
@@ -89,6 +91,11 @@ end
 
 function C:Detect()
 	C.hasClassicAPI = (type(GetCurrentChatGUID) == "function" and type(GetPlayerInfoByGUID) == "function")
+	C.hasClipboard = (type(CopyToClipboard) == "function")
+	C.hasFlashIcon = (type(FlashClientIcon) == "function")
+	C.hasAsyncPlayerLoad = C.hasClassicAPI and (type(C_PlayerInfo) == "table")
+		and (type(C_PlayerInfo.RequestLoadPlayerDataByGUID) == "function")
+	C.hasMemoryUsage = (type(UpdateAddOnMemoryUsage) == "function" and type(GetAddOnMemoryUsage) == "function")
 
 	-- UnitXP_SP3 wiki: "local xp3 = pcall(UnitXP, "nop", "nop")" -> TRUE if it exists.
 	-- The pcall success flag is the signal, not the function's own return value.
@@ -257,6 +264,15 @@ function C:TryGuid(name)
 				C_PlayerCache.RememberPlayer(guid, name, engClass)
 			end
 			return "guid"
+		elseif C.hasAsyncPlayerLoad and not C.pendingGuidNames[guid] then
+			local isPlayer = true
+			if type(C_PlayerInfo.GUIDIsPlayer) == "function" then
+				isPlayer = C_PlayerInfo.GUIDIsPlayer(guid)
+			end
+			if isPlayer then
+				C.pendingGuidNames[guid] = name
+				C_PlayerInfo.RequestLoadPlayerDataByGUID(guid)
+			end
 		end
 	end
 
@@ -523,10 +539,40 @@ if not C.orig_HandleWhoResult then
 	end
 end
 
--- 5d. OnEvent: instant resolution + UnitXP alert + login setup
+-- 5d. OnEvent: instant resolution + async GUID load + taskbar/sound alert + login setup
 if not C.orig_OnEvent then
 	C.orig_OnEvent = MessageBox.OnEvent
 	function MessageBox:OnEvent(evt)
+		if evt == "PLAYER_DATA_LOAD_RESULT" then
+			local guid = arg1
+			local success = arg2
+			C:Safe("guid-load", function()
+				local expected = guid and C.pendingGuidNames and C.pendingGuidNames[guid]
+				if not expected then return end
+				C.pendingGuidNames[guid] = nil
+				if not success or not C.hasClassicAPI then return end
+				local locClass, engClass, locRace, _, sex, gname = GetPlayerInfoByGUID(guid)
+				if engClass and (gname == nil or gname == expected) then
+					C:FeedPlayerInfo(expected, locClass, engClass, locRace, nil, sex)
+					if C_PlayerCache and C_PlayerCache.RememberPlayer then
+						C_PlayerCache.RememberPlayer(guid, expected, engClass)
+					end
+					if MessageBox.frame and MessageBox.frame:IsVisible() then
+						MessageBox:MarkContactListDirty()
+						if MessageBox.selectedContact == expected then
+							MessageBox:UpdateChatHeader()
+						end
+					end
+					local win = MessageBox.detachedWindows and MessageBox.detachedWindows[expected]
+					if win and win:IsVisible() and win.UpdateHeader then
+						win:UpdateHeader()
+					end
+					if C.traceOn then C:T("resolve", expected .. " via guid-async") end
+				end
+			end)
+			return
+		end
+
 		if (evt == "CHAT_MSG_WHISPER" or evt == "CHAT_MSG_WHISPER_INFORM")
 			and MessageBox.settings and arg2 and arg6 ~= "GM" then
 			local who = arg2
@@ -535,10 +581,16 @@ if not C.orig_OnEvent then
 				if C.traceOn then C:T("resolve", who .. " via " .. tostring(via)) end
 			end)
 		end
-		if evt == "CHAT_MSG_WHISPER" and C.hasUnitXP then
+		if evt == "CHAT_MSG_WHISPER" and (C.hasUnitXP or C.hasFlashIcon) then
 			C:Safe("xp-alert", function()
-				if C:Get("xpFlash") then UnitXP("notify", "taskbarIcon") end
-				if C:Get("xpSystemSound") then
+				if C:Get("xpFlash") then
+					if C.hasUnitXP then
+						UnitXP("notify", "taskbarIcon")
+					elseif C.hasFlashIcon then
+						FlashClientIcon()
+					end
+				end
+				if C.hasUnitXP and C:Get("xpSystemSound") then
 					local now = GetTime()
 					local cd = C:Get("xpSoundCooldown") or 2
 					if (now - (C.lastSoundAt or 0)) >= cd then
@@ -588,6 +640,88 @@ if MessageBox.UpdateChatHeader and not C.orig_UpdateChatHeader then
 			end
 		end)
 		return r
+	end
+end
+
+-- 5f. ShowCopyPopup: 1-click clipboard copy when ClassicAPI CopyToClipboard is available
+if MessageBox.ShowCopyPopup and not C.orig_ShowCopyPopup then
+	C.orig_ShowCopyPopup = MessageBox.ShowCopyPopup
+	function MessageBox:ShowCopyPopup(url)
+		if C.hasClipboard and C:Get("autoCopyUrl") and url and url ~= "" then
+			local copied = 0
+			C:Safe("copy-url", function() copied = CopyToClipboard(url) or 0 end)
+			if copied > 0 then
+				C:Say("copied URL to clipboard: " .. url)
+				return
+			end
+		end
+		return C.orig_ShowCopyPopup(self, url)
+	end
+end
+
+-- 5g. Shift-Click item links into focused detached pop-out windows (GetCurrentKeyBoardFocus)
+function C:FindFocusedDetachedEditBox()
+	if type(GetCurrentKeyBoardFocus) ~= "function" or not MessageBox.detachedWindows then
+		return nil
+	end
+	local focus = GetCurrentKeyBoardFocus()
+	if not focus then return nil end
+	for _, win in pairs(MessageBox.detachedWindows) do
+		if win and win:IsVisible() and win.editBox == focus then
+			return focus
+		end
+	end
+	return nil
+end
+
+if ContainerFrameItemButton_OnClick and not C.orig_ContainerFrameItemButton_OnClick then
+	C.orig_ContainerFrameItemButton_OnClick = ContainerFrameItemButton_OnClick
+	function ContainerFrameItemButton_OnClick(button, ignoreModifiers)
+		if button == "LeftButton" and IsShiftKeyDown() and not ignoreModifiers then
+			local eb = C:FindFocusedDetachedEditBox()
+			if eb then
+				local link = GetContainerItemLink(this:GetParent():GetID(), this:GetID())
+				if link then
+					eb:Insert(link)
+					eb:SetFocus()
+					return
+				end
+			end
+		end
+		return C.orig_ContainerFrameItemButton_OnClick(button, ignoreModifiers)
+	end
+end
+
+if PaperDollItemSlotButton_OnClick and not C.orig_PaperDollItemSlotButton_OnClick then
+	C.orig_PaperDollItemSlotButton_OnClick = PaperDollItemSlotButton_OnClick
+	function PaperDollItemSlotButton_OnClick(button, ignoreModifiers)
+		if button == "LeftButton" and IsShiftKeyDown() and not ignoreModifiers then
+			local eb = C:FindFocusedDetachedEditBox()
+			if eb then
+				local link = GetInventoryItemLink("player", this:GetID())
+				if link then
+					eb:Insert(link)
+					eb:SetFocus()
+					return
+				end
+			end
+		end
+		return C.orig_PaperDollItemSlotButton_OnClick(button, ignoreModifiers)
+	end
+end
+
+if HandleModifiedItemClick and not C.orig_HandleModifiedItemClick then
+	C.orig_HandleModifiedItemClick = HandleModifiedItemClick
+	function HandleModifiedItemClick(link)
+		if link then
+			local eb = C:FindFocusedDetachedEditBox()
+			if eb then
+				eb:Insert(link)
+				eb:SetFocus()
+				return
+			end
+		end
+		return C.orig_HandleModifiedItemClick(link)
 	end
 end
 
@@ -641,9 +775,21 @@ function C:OnLogin()
 		C.baseTimeout = MessageBox.WHO_TIMEOUT or 10
 	end
 
+	if type(FillLocalizedClassList) == "function" then
+		local tbl = {}
+		FillLocalizedClassList(tbl)
+		for token, localized in pairs(tbl) do
+			C:LearnClass(localized, token)
+		end
+	end
 	local loc, tok = UnitClass("player")
 	C:LearnClass(loc, tok)
 	for name, _ in pairs(MessageBox.playerCache) do C:NormalizeClass(name) end
+
+	if C.hasAsyncPlayerLoad and MessageBox.eventFrame and not C.playerLoadReg then
+		MessageBox.eventFrame:RegisterEvent("PLAYER_DATA_LOAD_RESULT")
+		C.playerLoadReg = true
+	end
 
 	if C.hasClassicAPI and C_PlayerCache then
 		-- persistent name/class cache: survives /reload and restarts
@@ -698,8 +844,66 @@ function C:PrintStats()
 		end
 	end
 	local qlen = MessageBox.whoQueue and table.getn(MessageBox.whoQueue) or 0
-	C:Say(string.format("stats: %d conversations, %d messages | cache: %d players (%d class, %d race, %d GM) | whoQueue: %d",
-		convos, msgs, cached, withClass, withRace, gms, qlen))
+	local memStr = ""
+	if C.hasMemoryUsage then
+		UpdateAddOnMemoryUsage()
+		local kb = GetAddOnMemoryUsage("MessageBox") or 0
+		if kb >= 1024 then
+			memStr = string.format(" | mem: %.2f MB", kb / 1024)
+		else
+			memStr = string.format(" | mem: %.1f KB", kb)
+		end
+	end
+	C:Say(string.format("stats: %d conversations, %d messages | cache: %d players (%d class, %d race, %d GM) | whoQueue: %d%s",
+		convos, msgs, cached, withClass, withRace, gms, qlen, memStr))
+end
+
+function C:CopyConversation(target)
+	if not C.hasClipboard then
+		C:Say("CopyToClipboard requires ClassicAPI v1.24+.")
+		return
+	end
+	local contact = nil
+	if target and target ~= "" then
+		if MessageBox.conversations and MessageBox.conversations[target] then
+			contact = target
+		elseif MessageBox.conversations then
+			local lower = string.lower(target)
+			for k, _ in pairs(MessageBox.conversations) do
+				if string.lower(k) == lower then contact = k; break end
+			end
+		end
+	else
+		contact = MessageBox.selectedContact
+	end
+	if not contact or not (MessageBox.conversations and MessageBox.conversations[contact]) then
+		C:Say("no conversation found to copy. Select a contact or use /mbox copy <name>.")
+		return
+	end
+	local c = MessageBox.conversations[contact]
+	local total = MessageBox:GetCount(c)
+	if total == 0 then
+		C:Say("conversation with " .. contact .. " is empty.")
+		return
+	end
+	local timeFmt = (MessageBox.settings and MessageBox.settings.use12HourFormat) and "%I:%M %p" or "%H:%M"
+	local lines = {}
+	for i = 1, total do
+		local ts = (type(c.times[i]) == "number") and date(timeFmt, c.times[i]) or tostring(c.times[i] or "")
+		local msg = tostring(c.messages[i] or "")
+		if c.system[i] then
+			table.insert(lines, string.format("[%s] * %s", ts, msg))
+		else
+			local who = c.outgoing[i] and "You" or contact
+			table.insert(lines, string.format("[%s] %s: %s", ts, who, msg))
+		end
+	end
+	local copied = CopyToClipboard(table.concat(lines, "\n"), true) or 0
+	if copied > 0 then
+		C:Say(string.format("copied %d messages with %s to clipboard (%d bytes).", total, contact, copied))
+	else
+		C:Say("failed to write to clipboard.")
+	end
 end
 
 function C:Slash(msg)
@@ -740,12 +944,14 @@ function C:Slash(msg)
 		return true
 
 	elseif verb == "xp" then
-		if not C.hasUnitXP then C:Say("UnitXP_SP3 not detected."); return true end
+		if not (C.hasUnitXP or C.hasFlashIcon) then C:Say("UnitXP_SP3 / ClassicAPI FlashClientIcon not detected."); return true end
 		if rest == "flash" then
 			local v = not C:Get("xpFlash"); C:Set("xpFlash", v); C:Say("taskbar flash: " .. C:OnOff(v))
 		elseif rest == "sound" then
+			if not C.hasUnitXP then C:Say("OS sound alert requires UnitXP_SP3."); return true end
 			local v = not C:Get("xpSystemSound"); C:Set("xpSystemSound", v); C:Say("OS sound alert: " .. C:OnOff(v))
 		elseif string.find(rest, "^cd%s+") then
+			if not C.hasUnitXP then C:Say("OS sound cooldown requires UnitXP_SP3."); return true end
 			local _, _, sec = string.find(rest, "^cd%s+(%S+)")
 			local n = tonumber(sec)
 			if n and n >= 0 then
@@ -755,8 +961,18 @@ function C:Slash(msg)
 				C:Say("/mbox xp cd <seconds>")
 			end
 		else
-			C:Say(string.format("taskbar flash %s, OS sound %s (cd %.1fs)  (/mbox xp flash | sound | cd <sec>; background only)",
-				C:OnOff(C:Get("xpFlash")), C:OnOff(C:Get("xpSystemSound")), C:Get("xpSoundCooldown") or 2))
+			local flashVia = C.hasUnitXP and "UnitXP" or "ClassicAPI"
+			C:Say(string.format("taskbar flash %s (%s), OS sound %s (cd %.1fs)  (/mbox xp flash | sound | cd <sec>; background only)",
+				C:OnOff(C:Get("xpFlash")), flashVia, C:OnOff(C:Get("xpSystemSound")), C:Get("xpSoundCooldown") or 2))
+		end
+		return true
+
+	elseif verb == "copy" then
+		if rest == "url" then
+			local v = not C:Get("autoCopyUrl"); C:Set("autoCopyUrl", v)
+			C:Say("1-click URL clipboard copy: " .. C:OnOff(v))
+		else
+			C:CopyConversation(rest)
 		end
 		return true
 
@@ -791,7 +1007,7 @@ function C:Slash(msg)
 		return true
 
 	elseif verb == "help" then
-		C:Say("extra commands: mods | who | xp | bubbles | log | stats | trace   (stock: queue | clear | stress)")
+		C:Say("extra commands: mods | who | xp | copy | bubbles | log | stats | trace   (stock: queue | clear | stress)")
 		return true
 	end
 	return false

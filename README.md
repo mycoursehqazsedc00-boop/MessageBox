@@ -6,7 +6,7 @@
 
 | Mod | Purpose in this addon | API Used | Required? |
 |---|---|---|---|
-| **ClassicAPI** | Instant class, race, and sex resolution on incoming/outgoing whispers (including cross-faction); persistent name-to-class cache across reloads; silent `/who` queries without chat spam or friends-panel popups | `GetCurrentChatGUID`, `GetPlayerInfoByGUID`, `C_PlayerCache`, `C_FriendList.SendWhoQueryByName`, `C_FriendList.IsWhoQueryPending`, `UnitGUID` | Optional |
+| **ClassicAPI** | Instant class, race, and sex resolution on incoming/outgoing whispers (including cross-faction & async GUID fallback); full localized class table at login; persistent name-to-class cache across reloads; silent `/who` queries without chat spam or friends-panel popups; 1-click URL/conversation clipboard copy; native taskbar flash fallback; live addon RAM usage in `/mbox stats`; Shift-Click item insertion into focused pop-out windows | `GetCurrentChatGUID`, `GetPlayerInfoByGUID`, `C_PlayerInfo.RequestLoadPlayerDataByGUID`, `C_PlayerCache`, `FillLocalizedClassList`, `C_FriendList.SendWhoQueryByName`, `C_FriendList.IsWhoQueryPending`, `CopyToClipboard`, `FlashClientIcon`, `UpdateAddOnMemoryUsage`, `GetAddOnMemoryUsage`, `GetCurrentKeyBoardFocus`, `UnitGUID` | Optional |
 | **UnitXP SP3** | Flash the Windows taskbar icon and optionally play a cooldown-gated OS sound on incoming whispers while the client is in the background | `UnitXP("notify", "taskbarIcon" / "systemSound")`, `pcall(UnitXP, "nop", "nop")` | Optional |
 | **Nampower** | Crash-save backup of conversations and settings; opt-in world chat bubbles for whispers; unit GUID lookup fallback | `WriteCustomFile`, `ReadCustomFile`, `CustomFileExists`, `NP_ChatBubblesWhisper`, `GetUnitGUID` | Optional (crash-save requires it) |
 | **SuperWoW** | Mod detection and GUID lookup fallback for visible units when ClassicAPI/Nampower GUID helpers are absent | `SUPERWOW_VERSION`, `UnitExists(unit)` (2nd return) | Optional |
@@ -24,16 +24,19 @@ All client-mod integrations are optional and `pcall`-guarded: with no mods insta
 ## What Was Added / Improved
 
 - **Added:**
-  - Instant contact class, race, and sex resolution via ClassicAPI (`GetCurrentChatGUID` / `GetPlayerInfoByGUID` / `C_PlayerCache`) and visible unit inspection (`target`, `mouseover`, `party1..4`, `raid1..40` with zero table/string allocation in `TryVisibleUnit`).
+  - Instant contact class, race, and sex resolution via ClassicAPI (`GetCurrentChatGUID` / `GetPlayerInfoByGUID` / `C_PlayerInfo.RequestLoadPlayerDataByGUID` + `PLAYER_DATA_LOAD_RESULT` / `C_PlayerCache`) and visible unit inspection (`target`, `mouseover`, `party1..4`, `raid1..40` with zero table/string allocation in `TryVisibleUnit`), plus full localized class-token seeding via `FillLocalizedClassList` at login.
+  - 1-click URL copy and `/mbox copy [name]` plain-text conversation copy via ClassicAPI `CopyToClipboard` (gracefully falls back to the stock Ctrl+C popup when absent).
+  - Shift-Click item linking from bags and character sheet directly into focused detached pop-out windows (`GetCurrentKeyBoardFocus`).
   - Cross-faction-friendly chat header info showing `Race (M)/(F)` when level/guild are unavailable.
   - Adaptive AIMD `/who` throttle controller (`MessageBox.WHO_INTERVAL` / `WHO_TIMEOUT`, 10–150s interval, up to 45s timeout) plus ClassicAPI silent `/who` and friends-panel popup suppression.
-  - UnitXP SP3 background taskbar flash and cooldown-gated OS sound alert (`xpSoundCooldown`, default `2s`).
+  - Background taskbar flash via UnitXP SP3 or ClassicAPI `FlashClientIcon` fallback, plus cooldown-gated UnitXP OS sound alerts (`xpSoundCooldown`, default `2s`).
   - Opt-in Nampower whisper chat bubbles (`NP_ChatBubblesWhisper`, only reverted if set by this addon).
-  - `/mbox stats` quick summary (conversation count, message count, cached players/classes/races/GMs, `/who` queue depth) and `/mbox trace` 200-line runtime diagnostic buffer.
+  - `/mbox stats` quick summary (conversation count, message count, cached players/classes/races/GMs, `/who` queue depth, and live Lua RAM usage when ClassicAPI profiling is present) and `/mbox trace` 200-line runtime diagnostic buffer.
 - **Fixed:**
   - Nil-guarded `bellButton:GetNormalTexture()` (`UI.lua`) with stock icon fallback and probed `OpenSans.ttf` (`Core.lua`) with `Fonts\FRIZQT__.TTF` fallback when `img/` or `font/` assets are missing.
-  - Prevented `UpdateContactList` and `UpdateChatHeader` from overwriting normalized `classUpper` tokens on non-English clients or wiping cached classes for offline friends.
-  - Preserved `arg2` fallback in `OnHyperlinkClick` so Shift-Clicking non-item links (spells, enchants, quests) inserts them into the whisper input.
+  - Prevented `UpdateContactList` and `UpdateChatHeader` from overwriting normalized `classUpper` tokens on non-English clients or wiping cached classes for offline friends; made contact search plain-text (`string.find(..., 1, true)`) so `[`, `(`, `%` no longer raise pattern errors.
+  - Preserved `arg2` fallback in `OnHyperlinkClick` (main window and detached pop-outs) so Shift-Clicking non-item links (spells, enchants, quests) inserts them into the whisper input.
+  - Added `UpdateHeader()` to detached pop-out windows, forced initial render on first message (`c.count == 1`), refreshed unread counts/scrollbar/header/display when re-opening a hidden pop-out, cleared open pop-outs and updated minimap badge + `crashSaveDirty` on conversation delete, and persisted dragged minimap button angle (`settings.minimapPos`).
   - Harvested late `/who` replies instead of discarding them, undoing timeout penalties and refreshing both `_fmtCache` and open detached window headers.
   - Trimmed leading/trailing whitespace in `/mbox` slash command parsing.
 
@@ -44,7 +47,8 @@ All client-mod integrations are optional and `pcall`-guarded: with no mods insta
   - `/mbox mods` — list detected client mods
   - `/mbox stats` — show conversation, message, cache, and `/who` queue statistics
   - `/mbox who [status | <seconds> | auto | reset | skip | silent]` — inspect or tune `/who` throttling
-  - `/mbox xp [flash | sound | cd <seconds>]` — configure UnitXP SP3 background alerts and sound cooldown
+  - `/mbox copy [url | <name>]` — toggle 1-click URL clipboard copy or copy a conversation to clipboard (ClassicAPI `CopyToClipboard`)
+  - `/mbox xp [flash | sound | cd <seconds>]` — configure background taskbar flash (UnitXP SP3 / ClassicAPI) and UnitXP sound cooldown
   - `/mbox bubbles [on | off]` — toggle Nampower whisper chat bubbles
   - `/mbox log` — print today's WeirdUtils chat log path
   - `/mbox trace [on | off | echo | dump | clear]` — toggle or dump the runtime trace buffer
