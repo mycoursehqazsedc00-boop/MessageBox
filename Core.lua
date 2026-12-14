@@ -367,10 +367,14 @@ function MessageBox:Deserialize(str)
     return result
 end
 
--- Returns the filename for the current character's crash save
+-- Returns the filename for the current character's crash save.
+-- Cached on first valid read because the 1.12 client frees unit objects before PLAYER_LOGOUT.
 function MessageBox:GetCrashSaveFilename()
-    local name = UnitName("player") or "Unknown"
-    return "MessageBox_" .. name .. ".dat"
+    local name = UnitName("player")
+    if name and name ~= "" and name ~= "Unknown" and name ~= "Unknown Entity" then
+        self.cachedPlayerName = name
+    end
+    return "MessageBox_" .. (self.cachedPlayerName or name or "Unknown") .. ".dat"
 end
 
 -- Write current session data to disk via Nampower

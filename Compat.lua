@@ -16,7 +16,7 @@
 
 MessageBox.compat = MessageBox.compat or {}
 local C = MessageBox.compat
-C.VERSION = "1.2.0"
+C.VERSION = "1.2.1"
 
 ------------------------------------------------------------------------
 -- 0. Settings, trace, small helpers
@@ -121,12 +121,87 @@ end
 
 function C:ModList()
 	local found = {}
-	if C.hasClassicAPI then table.insert(found, "ClassicAPI") end
-	if C.hasSuperWoW then table.insert(found, "SuperWoW") end
-	if C.hasNampower then table.insert(found, "Nampower") end
-	if C.hasUnitXP then table.insert(found, "UnitXP_SP3") end
-	if C.hasWeirdLog then table.insert(found, "WeirdUtils(logsessions)") end
+	if C.hasClassicAPI then
+		local label = "ClassicAPI"
+		if type(CLASSIC_API_VERSION) == "number" then
+			if CLASSIC_API_VERSION >= 99999999 then
+				label = "ClassicAPI (dev)"
+			else
+				local maj = math.floor(CLASSIC_API_VERSION / 10000)
+				local min = math.floor(math.mod(CLASSIC_API_VERSION, 10000) / 100)
+				local pat = math.mod(CLASSIC_API_VERSION, 100)
+				label = string.format("ClassicAPI v%d.%d.%d", maj, min, pat)
+			end
+		end
+		table.insert(found, label)
+	end
+	if C.hasSuperWoW then
+		local label = SUPERWOW_VERSION and ("SuperWoW " .. tostring(SUPERWOW_VERSION)) or "SuperWoW"
+		table.insert(found, label)
+	end
+	if C.hasNampower then
+		local label = "Nampower"
+		if type(GetNampowerVersion) == "function" then
+			local ok, maj, min, pat = pcall(GetNampowerVersion)
+			if ok and type(maj) == "number" then
+				if maj >= 9999 then
+					label = "Nampower (dev)"
+				else
+					label = string.format("Nampower v%d.%d.%d", maj, min or 0, pat or 0)
+				end
+			end
+		end
+		table.insert(found, label)
+	end
+	if C.hasUnitXP then
+		local label = "UnitXP_SP3"
+		local ok, tag = pcall(UnitXP, "version", "tag")
+		if ok and type(tag) == "string" and tag ~= "" then
+			label = "UnitXP_SP3 " .. tag
+		end
+		table.insert(found, label)
+	end
+	if C.hasWeirdLog then
+		local ver = GetWeirdUtilsVersion and GetWeirdUtilsVersion("logsessions")
+		local label = ver and ("WeirdUtils(logsessions " .. tostring(ver) .. ")") or "WeirdUtils(logsessions)"
+		table.insert(found, label)
+	end
 	return found
+end
+
+function C:SafeGetCVar(name)
+	if type(GetCVar) ~= "function" then return nil end
+	local ok, val = pcall(GetCVar, name)
+	if ok then return val end
+	return nil
+end
+
+function C:StripMarkup(text)
+	local s = tostring(text or "")
+	s = string.gsub(s, "|c%x%x%x%x%x%x%x%x", "")
+	s = string.gsub(s, "|r", "")
+	s = string.gsub(s, "|H[^|]*|h(.-)|h", "%1")
+	s = string.gsub(s, "|T[^|]*|t", "")
+	s = string.gsub(s, "|A[^|]*|a", "")
+	s = string.gsub(s, "|n", "\n")
+	s = string.gsub(s, "||", "|")
+	return s
+end
+
+-- Copy text via ClassicAPI CopyToClipboard, falling back to CNLocale UnitXP("CNLocale", "copy", text).
+function C:CopyText(text, removeMarkup)
+	if not text or text == "" then return 0 end
+	if C.hasClipboard then
+		local copied = 0
+		C:Safe("copy-capi", function() copied = CopyToClipboard(text, removeMarkup) or 0 end)
+		if copied > 0 then return copied end
+	end
+	if type(UnitXP) == "function" then
+		local out = removeMarkup and C:StripMarkup(text) or text
+		local ok, res = pcall(UnitXP, "CNLocale", "copy", out)
+		if ok and res == "ok" then return string.len(out) end
+	end
+	return 0
 end
 
 -- GUID of a unit token, from whichever mod provides one.
@@ -585,17 +660,20 @@ if not C.orig_OnEvent then
 			C:Safe("xp-alert", function()
 				if C:Get("xpFlash") then
 					if C.hasUnitXP then
-						UnitXP("notify", "taskbarIcon")
+						-- UnitXP SP3 v94 embedded addon already flashes on CHAT_MSG_WHISPER when UXP_NotifyFlash=1
+						if C:SafeGetCVar("UXP_NotifyFlash") ~= "1" then
+							UnitXP("notify", "taskbarIcon")
+						end
 					elseif C.hasFlashIcon then
 						FlashClientIcon()
 					end
 				end
-				if C.hasUnitXP and C:Get("xpSystemSound") then
+				if C.hasUnitXP and C:Get("xpSystemSound") and C:SafeGetCVar("UXP_NotifySound") ~= "1" then
 					local now = GetTime()
 					local cd = C:Get("xpSoundCooldown") or 2
 					if (now - (C.lastSoundAt or 0)) >= cd then
 						C.lastSoundAt = now
-						UnitXP("notify", "systemSound")
+						UnitXP("notify", "systemSound", "SystemDefault")
 					end
 				end
 			end)
@@ -643,19 +721,25 @@ if MessageBox.UpdateChatHeader and not C.orig_UpdateChatHeader then
 	end
 end
 
--- 5f. ShowCopyPopup: 1-click clipboard copy when ClassicAPI CopyToClipboard is available
+-- 5f. ShowCopyPopup: 1-click clipboard copy (ClassicAPI / CNLocale), read-only EditBox on fallback
 if MessageBox.ShowCopyPopup and not C.orig_ShowCopyPopup then
 	C.orig_ShowCopyPopup = MessageBox.ShowCopyPopup
 	function MessageBox:ShowCopyPopup(url)
-		if C.hasClipboard and C:Get("autoCopyUrl") and url and url ~= "" then
-			local copied = 0
-			C:Safe("copy-url", function() copied = CopyToClipboard(url) or 0 end)
+		if C:Get("autoCopyUrl") and url and url ~= "" then
+			local copied = C:CopyText(url, false)
 			if copied > 0 then
 				C:Say("copied URL to clipboard: " .. url)
 				return
 			end
 		end
-		return C.orig_ShowCopyPopup(self, url)
+		local r = C.orig_ShowCopyPopup(self, url)
+		C:Safe("copy-readonly", function()
+			if MessageBox.copyPopup and MessageBox.copyPopup.editBox
+				and type(MessageBox.copyPopup.editBox.SetReadOnly) == "function" then
+				MessageBox.copyPopup.editBox:SetReadOnly(true)
+			end
+		end)
+		return r
 	end
 end
 
@@ -859,8 +943,8 @@ function C:PrintStats()
 end
 
 function C:CopyConversation(target)
-	if not C.hasClipboard then
-		C:Say("CopyToClipboard requires ClassicAPI v1.24+.")
+	if not C.hasClipboard and type(UnitXP) ~= "function" then
+		C:Say("clipboard copy requires ClassicAPI v1.24+ or CNLocale.")
 		return
 	end
 	local contact = nil
@@ -898,11 +982,11 @@ function C:CopyConversation(target)
 			table.insert(lines, string.format("[%s] %s: %s", ts, who, msg))
 		end
 	end
-	local copied = CopyToClipboard(table.concat(lines, "\n"), true) or 0
+	local copied = C:CopyText(table.concat(lines, "\n"), true)
 	if copied > 0 then
 		C:Say(string.format("copied %d messages with %s to clipboard (%d bytes).", total, contact, copied))
 	else
-		C:Say("failed to write to clipboard.")
+		C:Say("clipboard copy failed (requires ClassicAPI v1.24+ or CNLocale).")
 	end
 end
 
