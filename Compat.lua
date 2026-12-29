@@ -16,7 +16,7 @@
 
 MessageBox.compat = MessageBox.compat or {}
 local C = MessageBox.compat
-C.VERSION = "1.2.1"
+C.VERSION = "1.2.2"
 
 ------------------------------------------------------------------------
 -- 0. Settings, trace, small helpers
@@ -96,6 +96,8 @@ function C:Detect()
 	C.hasAsyncPlayerLoad = C.hasClassicAPI and (type(C_PlayerInfo) == "table")
 		and (type(C_PlayerInfo.RequestLoadPlayerDataByGUID) == "function")
 	C.hasMemoryUsage = (type(UpdateAddOnMemoryUsage) == "function" and type(GetAddOnMemoryUsage) == "function")
+	C.hasAddOnProfiler = (type(C_AddOnProfiler) == "table" and type(C_AddOnProfiler.GetAddOnMetric) == "function")
+	C.hasAutoComplete = (type(C_AutoComplete) == "table" and type(C_AutoComplete.GetAutoCompleteResults) == "function")
 
 	-- UnitXP_SP3 wiki: "local xp3 = pcall(UnitXP, "nop", "nop")" -> TRUE if it exists.
 	-- The pcall success flag is the signal, not the function's own return value.
@@ -809,6 +811,64 @@ if HandleModifiedItemClick and not C.orig_HandleModifiedItemClick then
 	end
 end
 
+-- 5h. Contact search Enter-to-whisper using ClassicAPI C_AutoComplete
+function C:AutoCompleteContact(prefix)
+	if not prefix or prefix == "" then return nil end
+	local clean = string.gsub(prefix, "^%s*(.-)%s*$", "%1")
+	if clean == "" then return nil end
+
+	-- 1. ClassicAPI C_AutoComplete (Guild, Party/Raid, Friends, Interacted, Online, Nearby, AccountChars)
+	if C.hasAutoComplete then
+		local res = nil
+		C:Safe("autocomplete", function()
+			-- 247 = InGroup(1)+InGuild(2)+Friend(4)+InteractedWith(16)+Online(32)+InAOI(64)+AccountCharacter(128)
+			res = C_AutoComplete.GetAutoCompleteResults(clean, 5, string.len(clean), true, 247, 0)
+		end)
+		if res and res[1] and res[1].name then
+			return res[1].name
+		end
+	end
+
+	-- 2. Fallback: first matching visible friend or conversation
+	if MessageBox.visibleFriends and MessageBox.visibleFriends[1] and MessageBox.visibleFriends[1].name then
+		return MessageBox.visibleFriends[1].name
+	end
+	if MessageBox.visibleConversations and MessageBox.visibleConversations[1] and MessageBox.visibleConversations[1].name then
+		return MessageBox.visibleConversations[1].name
+	end
+
+	-- 3. Single-word fallback: open conversation with the typed name
+	if not string.find(clean, "%s") then
+		return clean
+	end
+	return nil
+end
+
+function C:HookContactSearch()
+	local sb = getglobal("MessageBoxContactSearch")
+	if not sb or sb._mbCompatEnterHooked then return end
+	sb._mbCompatEnterHooked = true
+	sb:SetScript("OnEnterPressed", function()
+		local text = this:GetText() or ""
+		local target = C:AutoCompleteContact(text)
+		this:SetText("")
+		this:ClearFocus()
+		if target then
+			MessageBox:SelectContact(target)
+			MessageBox:ShowFrame()
+		end
+	end)
+end
+
+if MessageBox.CreateFrame and not C.orig_CreateFrame then
+	C.orig_CreateFrame = MessageBox.CreateFrame
+	function MessageBox:CreateFrame()
+		local r = C.orig_CreateFrame(self)
+		C:Safe("hook-search", C.HookContactSearch, C)
+		return r
+	end
+end
+
 ------------------------------------------------------------------------
 -- 6. Login setup
 ------------------------------------------------------------------------
@@ -834,10 +894,10 @@ function C:HookFriendsFrame()
 	C.friendsHooked = true
 	local orig = FriendsFrame_OnEvent
 	FriendsFrame_OnEvent = function()
-		-- ClassicAPI doc: gate on IsWhoQueryPending so our silent /who doesn't
-		-- pop the friends panel, while user-issued /who still works.
+		-- ClassicAPI v1.27+ clears IsWhoQueryPending() when the answer arrives (up to 10s).
+		local guardWin = math.max(C:CurTimeout() + 2, 12)
 		if event == "WHO_LIST_UPDATE" and C:Get("classicSilentWho")
-			and C_FriendList.IsWhoQueryPending() and (GetTime() - C.who.lastSendAt) < 5 then
+			and C_FriendList.IsWhoQueryPending() and (GetTime() - C.who.lastSendAt) < guardWin then
 			return
 		end
 		return orig()
@@ -938,8 +998,18 @@ function C:PrintStats()
 			memStr = string.format(" | mem: %.1f KB", kb)
 		end
 	end
-	C:Say(string.format("stats: %d conversations, %d messages | cache: %d players (%d class, %d race, %d GM) | whoQueue: %d%s",
-		convos, msgs, cached, withClass, withRace, gms, qlen, memStr))
+	local cpuStr = ""
+	if C.hasAddOnProfiler then
+		local recentId = (Enum and Enum.AddOnProfilerMetric and Enum.AddOnProfilerMetric.RecentAverageTime) or 1
+		local peakId = (Enum and Enum.AddOnProfilerMetric and Enum.AddOnProfilerMetric.PeakTime) or 4
+		local okR, recent = pcall(C_AddOnProfiler.GetAddOnMetric, "MessageBox", recentId)
+		local okP, peak = pcall(C_AddOnProfiler.GetAddOnMetric, "MessageBox", peakId)
+		if okR and okP and type(recent) == "number" and type(peak) == "number" then
+			cpuStr = string.format(" | cpu: %.3fms (peak %.2fms)", recent, peak)
+		end
+	end
+	C:Say(string.format("stats: %d conversations, %d messages | cache: %d players (%d class, %d race, %d GM) | whoQueue: %d%s%s",
+		convos, msgs, cached, withClass, withRace, gms, qlen, memStr, cpuStr))
 end
 
 function C:CopyConversation(target)
@@ -1086,12 +1156,26 @@ function C:Slash(msg)
 		end
 		return true
 
+	elseif verb == "w" then
+		if rest == "" then
+			C:Say("/mbox w <name_or_prefix>")
+		else
+			local target = C:AutoCompleteContact(rest)
+			if target then
+				MessageBox:SelectContact(target)
+				MessageBox:ShowFrame()
+			else
+				C:Say("no matching contact for '" .. rest .. "'.")
+			end
+		end
+		return true
+
 	elseif verb == "stats" then
 		C:PrintStats()
 		return true
 
 	elseif verb == "help" then
-		C:Say("extra commands: mods | who | xp | copy | bubbles | log | stats | trace   (stock: queue | clear | stress)")
+		C:Say("extra commands: mods | w <name> | who | xp | copy | bubbles | log | stats | trace   (stock: queue | clear | stress)")
 		return true
 	end
 	return false

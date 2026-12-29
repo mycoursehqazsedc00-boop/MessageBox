@@ -491,9 +491,16 @@ function MessageBox:InitializeMenu(level)
     end
 
     info = {}
-    info.text = "Ignore"
-    info.notCheckable = 1
-    info.func = function() AddIgnore(name) end
+    local isIgnored = (type(C_FriendList) == "table" and type(C_FriendList.IsIgnored) == "function" and C_FriendList.IsIgnored(name))
+    if isIgnored then
+        info.text = "Unignore"
+        info.notCheckable = 1
+        info.func = function() DelIgnore(name) end
+    else
+        info.text = "Ignore"
+        info.notCheckable = 1
+        info.func = function() AddIgnore(name) end
+    end
     UIDropDownMenu_AddButton(info, level)
 
     info = {}
